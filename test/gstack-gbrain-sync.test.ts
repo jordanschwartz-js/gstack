@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect } from "bun:test";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync } from "fs";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, chmodSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { spawnSync } from "child_process";
@@ -19,11 +19,16 @@ function makeTestHome(): string {
   return mkdtempSync(join(tmpdir(), "gstack-gbrain-sync-"));
 }
 
-function runScript(args: string[], env: Record<string, string> = {}): { stdout: string; stderr: string; exitCode: number } {
+function runScript(
+  args: string[],
+  env: Record<string, string> = {},
+  cwd?: string,
+): { stdout: string; stderr: string; exitCode: number } {
   const result = spawnSync("bun", [SCRIPT, ...args], {
     encoding: "utf-8",
     timeout: 60000,
     env: { ...process.env, ...env },
+    cwd,
   });
   return {
     stdout: result.stdout || "",
@@ -93,10 +98,9 @@ describe("gstack-gbrain-sync CLI", () => {
   });
 
   it("dry-run derives a stable source id from the canonical git remote", () => {
-    // The source id pattern is `gstack-code-<canonicalized-remote>`. For this
-    // repo (github.com/garrytan/gstack), the slug should appear in the dry-run
-    // preview line. We don't pin the exact slug — just verify the prefix +
-    // that the preview command would target a source with id gstack-code-*.
+    // The source id pattern is `gstack-code-<compact-slug>-<hash>`. GBrain caps
+    // source ids at 32 chars, so the dry-run preview must stay valid even when
+    // the canonical remote is much longer than that.
     const home = makeTestHome();
     const gstackHome = join(home, ".gstack");
     mkdirSync(gstackHome, { recursive: true });
@@ -105,6 +109,62 @@ describe("gstack-gbrain-sync CLI", () => {
     expect(r.exitCode).toBe(0);
     expect(r.stdout).toMatch(/gbrain sources add gstack-code-[a-z0-9-]+/);
     expect(r.stdout).toMatch(/gbrain sync --strategy code --source gstack-code-[a-z0-9-]+/);
+    const sourceId = r.stdout.match(/gbrain sources add (gstack-code-[a-z0-9-]+)/)?.[1];
+    expect(sourceId).toBeDefined();
+    expect(sourceId!.length).toBeLessThanOrEqual(32);
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("initial incremental code sync defers embeddings for an empty source", () => {
+    const home = makeTestHome();
+    const gstackHome = join(home, ".gstack");
+    const binDir = join(home, "bin");
+    const repo = join(home, "repo");
+    const argsLog = join(home, "gbrain-args.log");
+    const statePath = join(home, "gbrain-source-id");
+    mkdirSync(gstackHome, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(repo, { recursive: true });
+
+    spawnSync("git", ["init"], { cwd: repo, stdio: "ignore" });
+    writeFileSync(join(repo, "index.ts"), "export const x = 1;\n");
+    spawnSync("git", ["add", "-A"], { cwd: repo, stdio: "ignore" });
+
+    const fakeGbrain = join(binDir, "gbrain");
+    writeFileSync(fakeGbrain, `#!/bin/sh
+echo "$@" >> "$GBRAIN_ARGS_LOG"
+if [ "$1" = "sources" ] && [ "$2" = "list" ]; then
+  if [ -f "$GBRAIN_STATE" ]; then
+    id=$(cat "$GBRAIN_STATE")
+    printf '{"sources":[{"id":"%s","local_path":"%s","page_count":0}]}' "$id" "$PWD"
+  else
+    printf '{"sources":[]}'
+  fi
+  exit 0
+fi
+if [ "$1" = "sources" ] && [ "$2" = "add" ]; then
+  echo "$3" > "$GBRAIN_STATE"
+  exit 0
+fi
+if [ "$1" = "sync" ]; then
+  exit 0
+fi
+exit 0
+`);
+    chmodSync(fakeGbrain, 0o755);
+
+    const r = runScript(["--incremental", "--code-only", "--quiet"], {
+      HOME: home,
+      GSTACK_HOME: gstackHome,
+      PATH: `${binDir}:${process.env.PATH}`,
+      GBRAIN_ARGS_LOG: argsLog,
+      GBRAIN_STATE: statePath,
+    }, repo);
+
+    expect(r.exitCode).toBe(0);
+    const logged = readFileSync(argsLog, "utf-8");
+    expect(logged).toContain("sync --strategy code --source");
+    expect(logged).toContain("--no-embed");
     rmSync(home, { recursive: true, force: true });
   });
 

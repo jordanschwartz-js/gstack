@@ -33,6 +33,7 @@ import { existsSync, statSync, mkdirSync, writeFileSync, readFileSync, unlinkSyn
 import { join, dirname } from "path";
 import { execSync, execFileSync, spawnSync } from "child_process";
 import { homedir } from "os";
+import { createHash } from "crypto";
 
 import { detectEngineTier, withErrorContext, canonicalizeRemote } from "../lib/gstack-memory-helpers";
 import { sourcePageCount } from "../lib/gbrain-sources";
@@ -158,20 +159,36 @@ function originUrl(): string | null {
 }
 
 /**
- * Derive a stable source id for the cwd code corpus. Pattern: `gstack-code-<slug>`,
- * where <slug> comes from canonicalizeRemote() then `/` → `-` (e.g.,
- * `github.com/garrytan/gstack` → `gstack-code-github-com-garrytan-gstack`).
+ * Derive a stable GBrain source id for the cwd code corpus.
  *
- * Falls back to `gstack-code-<basename(repo)>` when there is no origin (local repo).
+ * GBrain source ids are intentionally short: 1-32 lowercase alnum chars with
+ * optional interior hyphens. Canonical remotes like
+ * `github.com/garrytan/gstack` are too long if used literally, so keep a short
+ * human hint plus a hash suffix for stability and collision resistance.
  */
 function deriveCodeSourceId(repoPath: string): string {
   const remote = canonicalizeRemote(originUrl());
-  if (remote) {
-    return `gstack-code-${remote.replace(/[\/\s]+/g, "-").replace(/-+/g, "-")}`;
-  }
-  // Fallback for repos without a remote.
-  const base = repoPath.split("/").pop() || "repo";
-  return `gstack-code-${base.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/-+/g, "-")}`;
+  const raw = remote || repoPath.split("/").pop() || "repo";
+  return compactCodeSourceId(raw);
+}
+
+function compactCodeSourceId(raw: string): string {
+  const prefix = "gstack-code-";
+  const hash = createHash("sha1").update(raw).digest("hex").slice(0, 8);
+  const maxLen = 32;
+  const hintRoom = maxLen - prefix.length - 1 - hash.length;
+  const repoHint = raw
+    .replace(/\.git$/i, "")
+    .split(/[/:]/)
+    .filter(Boolean)
+    .pop() || raw;
+  const hint = repoHint
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "") || "repo";
+  const compactHint = hint.slice(0, Math.max(1, hintRoom)).replace(/-+$/g, "") || "repo";
+  return `${prefix}${compactHint}-${hash}`;
 }
 
 function gbrainAvailable(): boolean {
@@ -277,9 +294,13 @@ function runCodeImport(args: CliArgs): StageResult {
   }
 
   // Step 2: Run sync or reindex.
+  const pageCountBeforeSync = sourcePageCount(sourceId);
+  const deferInitialCodeEmbeddings =
+    args.mode === "incremental" && (pageCountBeforeSync === null || pageCountBeforeSync === 0);
   const syncArgs = args.mode === "full"
     ? ["reindex-code", "--source", sourceId, "--yes"]
     : ["sync", "--strategy", "code", "--source", sourceId];
+  if (deferInitialCodeEmbeddings) syncArgs.push("--no-embed");
 
   const syncResult = spawnSync("gbrain", syncArgs, {
     stdio: args.quiet ? ["ignore", "ignore", "ignore"] : ["ignore", "inherit", "inherit"],
