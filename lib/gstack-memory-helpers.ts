@@ -14,7 +14,7 @@
  *
  * NOTE: secretScanFile() currently shells out to `gitleaks` from PATH; the vendored
  * binary install is part of Lane E (setup-gbrain). When gitleaks is missing, the
- * helper warns once and returns an empty findings list — fail-safe defaults.
+ * helper reports scanner="missing" so callers can fail closed before writing.
  */
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, appendFileSync } from "fs";
@@ -140,7 +140,7 @@ function gitleaksAvailable(): boolean {
  * (empty if clean). When gitleaks is not in PATH, returns scanned=false with
  * scanner="missing" — caller decides whether to skip the file or proceed.
  *
- * Per D19: gitleaks runs at ingest time before any put_page / put_file write.
+ * Per D19: gitleaks runs at ingest time before any gbrain page / file write.
  * Replaces the inadequate regex scanner in bin/gstack-brain-sync (which only
  * applies to staged git diffs).
  */
