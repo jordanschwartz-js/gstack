@@ -21,11 +21,11 @@ const ROOT = path.resolve(import.meta.dir, '..');
 const DETECT = path.join(ROOT, 'bin', 'gstack-gbrain-detect');
 const INSTALL = path.join(ROOT, 'bin', 'gstack-gbrain-install');
 
-// Minimal PATH with POSIX tools + homebrew (for jq/git/curl) but no user-bin
-// dirs — this keeps `gbrain` out of PATH deterministically across dev machines
-// while still finding jq, git, curl, sed, cat, etc. Each test can prepend a
-// fake-gbrain dir when it wants to simulate presence.
-const SAFE_PATH = '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin';
+// Minimal PATH with POSIX tools but no Homebrew/user-bin dirs. Tests that need
+// jq add a symlink to the real jq in their temp bin so a machine-level
+// /opt/homebrew/bin/gbrain cannot leak into "no gbrain on PATH" cases.
+const SAFE_PATH = '/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin';
+const REAL_JQ = spawnSync('/bin/sh', ['-lc', 'command -v jq'], { encoding: 'utf-8' }).stdout.trim();
 
 let tmpHome: string;
 let tmpHomeReal: string;
@@ -50,6 +50,18 @@ function run(bin: string, args: string[], opts: RunOpts = {}) {
   };
 }
 
+function seedJq(binDir: string) {
+  if (!REAL_JQ) return;
+  const jqPath = path.join(binDir, 'jq');
+  if (!fs.existsSync(jqPath)) fs.symlinkSync(REAL_JQ, jqPath);
+}
+
+function makeEmptyToolBin(): string {
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'empty-bin-'));
+  seedJq(binDir);
+  return binDir;
+}
+
 beforeEach(() => {
   tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gbrain-detect-gstack-'));
   tmpHomeReal = fs.mkdtempSync(path.join(os.tmpdir(), 'gbrain-detect-home-'));
@@ -63,7 +75,7 @@ afterEach(() => {
 describe('gstack-gbrain-detect', () => {
   test('emits valid JSON even when nothing is configured', () => {
     // Override PATH to exclude any real gbrain so the test is deterministic.
-    const emptyBin = fs.mkdtempSync(path.join(os.tmpdir(), 'empty-bin-'));
+    const emptyBin = makeEmptyToolBin();
     try {
       const r = run(DETECT, [], { env: { PATH: `${emptyBin}:${SAFE_PATH}` } });
       expect(r.status).toBe(0);
@@ -82,7 +94,7 @@ describe('gstack-gbrain-detect', () => {
 
   test('reports gstack_brain_git: true when GSTACK_HOME has a .git dir', () => {
     fs.mkdirSync(path.join(tmpHome, '.git'));
-    const emptyBin = fs.mkdtempSync(path.join(os.tmpdir(), 'empty-bin-'));
+    const emptyBin = makeEmptyToolBin();
     try {
       const r = run(DETECT, [], { env: { PATH: `${emptyBin}:${SAFE_PATH}` } });
       const j = JSON.parse(r.stdout);
@@ -99,7 +111,7 @@ describe('gstack-gbrain-detect', () => {
       path.join(tmpHomeReal, '.gbrain', 'config.json'),
       JSON.stringify({ engine: 'pglite', database_path: '/tmp/x.pglite' })
     );
-    const emptyBin = fs.mkdtempSync(path.join(os.tmpdir(), 'empty-bin-'));
+    const emptyBin = makeEmptyToolBin();
     try {
       const r = run(DETECT, [], { env: { PATH: `${emptyBin}:${SAFE_PATH}` } });
       const j = JSON.parse(r.stdout);
@@ -113,7 +125,7 @@ describe('gstack-gbrain-detect', () => {
   test('malformed config returns null engine, does not crash', () => {
     fs.mkdirSync(path.join(tmpHomeReal, '.gbrain'));
     fs.writeFileSync(path.join(tmpHomeReal, '.gbrain', 'config.json'), 'not valid json{');
-    const emptyBin = fs.mkdtempSync(path.join(os.tmpdir(), 'empty-bin-'));
+    const emptyBin = makeEmptyToolBin();
     try {
       const r = run(DETECT, [], { env: { PATH: `${emptyBin}:${SAFE_PATH}` } });
       expect(r.status).toBe(0);
@@ -132,6 +144,7 @@ describe('gstack-gbrain-detect', () => {
       '#!/bin/bash\necho "0.18.2"\nexit 0\n',
       { mode: 0o755 }
     );
+    seedJq(fakeBin);
     try {
       const r = run(DETECT, [], { env: { PATH: `${fakeBin}:${SAFE_PATH}` } });
       expect(r.status).toBe(0);
@@ -200,6 +213,7 @@ describe('gstack-gbrain-install D19 PATH-shadow validation', () => {
       `#!/bin/bash\necho "${version}"\nexit 0\n`,
       { mode: 0o755 }
     );
+    seedJq(binDir);
     return binDir;
   }
 
@@ -254,7 +268,7 @@ describe('gstack-gbrain-install D19 PATH-shadow validation', () => {
 
   test('fails hard when no gbrain on PATH after supposed install', () => {
     const installDir = seedInstallDir('0.18.2');
-    const emptyBin = fs.mkdtempSync(path.join(os.tmpdir(), 'empty-bin-'));
+    const emptyBin = makeEmptyToolBin();
     try {
       const r = run(INSTALL, ['--validate-only', '--install-dir', installDir], {
         env: { PATH: `${emptyBin}:${SAFE_PATH}` },

@@ -9,7 +9,7 @@
  *                                    --strategy code` (incremental) or
  *                                    `gbrain reindex-code --yes` (--full).
  *                                    NEVER `gbrain import` (markdown only).
- *   2. Transcripts + curated memory → gstack-memory-ingest (typed put_page)
+ *   2. Transcripts + curated memory → gstack-memory-ingest (typed page writes)
  *   3. Curated artifacts to git    → gstack-brain-sync (existing pipeline)
  *
  * Modes:
@@ -195,15 +195,19 @@ function deriveCodeSourceId(repoPath: string): string {
  * stale duplicate hits. We remove the legacy id once, on the first new-format
  * sync from any worktree of this repo, so users don't accumulate orphans.
  */
-function deriveLegacyCodeSourceId(repoPath: string): string {
+function deriveLegacyCodeSourceIds(repoPath: string): string[] {
   const remote = canonicalizeRemote(originUrl());
+  const legacyIds: string[] = [];
   if (remote) {
     const segs = remote.split("/").filter(Boolean);
     const slugSource = segs.slice(-2).join("-");
-    return constrainSourceId("gstack-code", slugSource);
+    legacyIds.push(constrainSourceId("gstack-code", slugSource));
+  } else {
+    const base = repoPath.split("/").pop() || "repo";
+    legacyIds.push(constrainSourceId("gstack-code", base));
   }
-  const base = repoPath.split("/").pop() || "repo";
-  return constrainSourceId("gstack-code", base);
+  legacyIds.push(compactCodeSourceId(remote || repoPath));
+  return [...new Set(legacyIds)];
 }
 
 /**
@@ -230,6 +234,26 @@ function constrainSourceId(prefix: string, raw: string): string {
   if (tailBudget < 1) return `${prefix}-${hash}`;
   const tail = slug.slice(-tailBudget).replace(/^-+|-+$/g, "");
   return tail ? `${prefix}-${tail}-${hash}` : `${prefix}-${hash}`;
+}
+
+function compactCodeSourceId(raw: string): string {
+  const prefix = "gstack-code-";
+  const hash = createHash("sha1").update(raw || "_empty").digest("hex").slice(0, 8);
+  const maxLen = 32;
+  const hintRoom = maxLen - prefix.length - 1 - hash.length;
+  const repoHint = raw
+    .replace(/\.git$/i, "")
+    .split(/[/:]/)
+    .filter(Boolean)
+    .pop() || "";
+  const hint = repoHint
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+  if (!hint) return `${prefix}${hash}`;
+  const compactHint = hint.slice(0, Math.max(1, hintRoom)).replace(/-+$/g, "") || "repo";
+  return `${prefix}${compactHint}-${hash}`;
 }
 
 function gbrainAvailable(): boolean {
@@ -320,9 +344,9 @@ async function runCodeImport(args: CliArgs): Promise<StageResult> {
   // hits forever if we left the orphan in place. Remove the legacy id once
   // here so users don't accumulate orphans.
   // Failure is non-fatal — we still register the new id below.
-  const legacyId = deriveLegacyCodeSourceId(root);
-  let legacyRemoved = false;
-  if (legacyId !== sourceId) {
+  const legacyIds = deriveLegacyCodeSourceIds(root).filter((id) => id !== sourceId);
+  const removedLegacyIds: string[] = [];
+  for (const legacyId of legacyIds) {
     const rm = spawnSync("gbrain", ["sources", "remove", legacyId, "--confirm-destructive"], {
       encoding: "utf-8",
       timeout: 30_000,
@@ -330,7 +354,7 @@ async function runCodeImport(args: CliArgs): Promise<StageResult> {
     });
     // Treat absent-source as success (clean state). gbrain emits "not found" on
     // missing id; treat any non-zero exit without "not found" as a soft fail.
-    if (rm.status === 0) legacyRemoved = true;
+    if (rm.status === 0) removedLegacyIds.push(legacyId);
   }
 
   // Step 1: Ensure source registered (idempotent). Single source of truth in lib —
@@ -387,7 +411,7 @@ async function runCodeImport(args: CliArgs): Promise<StageResult> {
     stdio: ["ignore", "pipe", "pipe"],
   });
   const pageCount = sourcePageCount(sourceId);
-  const legacyNote = legacyRemoved ? `, removed legacy ${legacyId}` : "";
+  const legacyNote = removedLegacyIds.length ? `, removed legacy ${removedLegacyIds.join(",")}` : "";
   const baseSummary = `${registered ? "registered + " : ""}synced ${sourceId} (page_count=${pageCount ?? "unknown"}${legacyNote})`;
 
   if (attach.status !== 0) {
