@@ -5,6 +5,7 @@
 
 import { describe, test, expect } from 'bun:test';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { validateHostConfig, validateAllConfigs, type HostConfig } from '../scripts/host-config';
 import {
@@ -293,15 +294,20 @@ describe('HOST_PATHS derivation from configs', () => {
 describe('host-config-export.ts CLI', () => {
   const EXPORT_SCRIPT = path.join(ROOT, 'scripts', 'host-config-export.ts');
 
-  function run(...args: string[]): { stdout: string; stderr: string; exitCode: number } {
+  function runWithEnv(args: string[], env: Record<string, string> = {}): { stdout: string; stderr: string; exitCode: number } {
     const result = Bun.spawnSync(['bun', 'run', EXPORT_SCRIPT, ...args], {
       cwd: ROOT, stdout: 'pipe', stderr: 'pipe',
+      env: { ...process.env, ...env },
     });
     return {
       stdout: result.stdout.toString().trim(),
       stderr: result.stderr.toString().trim(),
       exitCode: result.exitCode,
     };
+  }
+
+  function run(...args: string[]): { stdout: string; stderr: string; exitCode: number } {
+    return runWithEnv(args);
   }
 
   test('list prints all host names', () => {
@@ -374,11 +380,23 @@ describe('host-config-export.ts CLI', () => {
     expect(exitCode).toBe(1);
   });
 
-  test('detect finds claude (since we are running in claude)', () => {
-    const { stdout, exitCode } = run('detect');
-    expect(exitCode).toBe(0);
-    // claude binary should be on PATH in this environment
-    expect(stdout).toContain('claude');
+  test('detect finds registered host binaries on PATH', () => {
+    const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-host-detect-'));
+    try {
+      for (const name of ['claude', 'codex']) {
+        fs.writeFileSync(path.join(binDir, name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      }
+      const { stdout, exitCode } = runWithEnv(['detect'], {
+        PATH: `${binDir}:${process.env.PATH || ''}`,
+      });
+      const names = stdout.split('\n').filter(Boolean);
+      expect(exitCode).toBe(0);
+      expect(names).toContain('claude');
+      expect(names).toContain('codex');
+      expect(names.every((name) => ALL_HOST_NAMES.includes(name))).toBe(true);
+    } finally {
+      fs.rmSync(binDir, { recursive: true, force: true });
+    }
   });
 
   test('unknown command exits 1', () => {

@@ -229,10 +229,11 @@ describe('gstack-gbrain-source-wireup — wireup mode', () => {
 
   test('--strict + gbrain missing on PATH: exits 2', () => {
     setupGstackRepo('git@github.com:user/gstack-brain-user.git');
-    // Don't make a fake gbrain — fakeBinDir is empty. Keep system dirs on PATH
-    // so basic commands (git, awk, sed, etc.) work; only `gbrain` is absent.
+    // Don't make a fake gbrain — fakeBinDir is empty. Keep only system dirs on
+    // PATH so basic commands (git, awk, sed, etc.) work while Homebrew's real
+    // linked `gbrain` remains hidden from this isolation case.
     const r = run(['--strict'], {
-      env: { PATH: `${fakeBinDir}:/usr/bin:/bin:/opt/homebrew/bin` },
+      env: { PATH: `${fakeBinDir}:/usr/bin:/bin` },
     });
     expect(r.status).toBe(2);
   });

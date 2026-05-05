@@ -159,51 +159,35 @@ function originUrl(): string | null {
 }
 
 /**
- * Derive a stable source id for the cwd code corpus. Pattern: `gstack-code-<slug>`.
+ * Derive a stable GBrain source id for the cwd code corpus.
  *
- * gbrain enforces source ids to be 1-32 lowercase alnum chars with optional interior
- * hyphens. We use the last two segments of the canonical remote (org/repo) and skip
- * the host — `github.com` etc. is the same for nearly every user and just eats budget.
- * If the resulting id still exceeds 32 chars, we keep the tail (most distinctive end)
- * and append a 6-char hash of the full slug for collision resistance.
- *
- * Falls back to the repo basename when there is no origin (local repo).
+ * GBrain source ids must be short and validator-clean: 1-32 lowercase alnum
+ * chars with optional interior hyphens. Keep a human hint plus a hash suffix so
+ * local repos with the same basename still get distinct source ids.
  */
 function deriveCodeSourceId(repoPath: string): string {
   const remote = canonicalizeRemote(originUrl());
-  if (remote) {
-    const segs = remote.split("/").filter(Boolean);
-    const slugSource = segs.slice(-2).join("-");
-    return constrainSourceId("gstack-code", slugSource);
-  }
-  const base = repoPath.split("/").pop() || "repo";
-  return constrainSourceId("gstack-code", base);
+  return compactCodeSourceId(remote || repoPath);
 }
 
-/**
- * Build a gbrain-valid source id (1-32 lowercase alnum + interior hyphens). Sanitizes
- * `raw`, prefixes with `prefix`, and falls back to a hashed-tail form when total length
- * would exceed 32 chars.
- */
-function constrainSourceId(prefix: string, raw: string): string {
-  const MAX = 32;
-  const slug = raw.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-  // Empty slug after sanitize (e.g. raw was all non-alnum like "___") would
-  // produce "${prefix}-" which fails gbrain's validator on the trailing
-  // hyphen. Fall back to a deterministic hash of the original input so the
-  // result is stable across runs of the same repo.
-  if (!slug) {
-    const hash = createHash("sha1").update(raw || "_empty").digest("hex").slice(0, 6);
-    return `${prefix}-${hash}`;
-  }
-  const full = `${prefix}-${slug}`;
-  if (full.length <= MAX) return full;
-  const hash = createHash("sha1").update(slug).digest("hex").slice(0, 6);
-  // Total budget: prefix + "-" + tail + "-" + hash
-  const tailBudget = MAX - prefix.length - 2 - hash.length;
-  if (tailBudget < 1) return `${prefix}-${hash}`;
-  const tail = slug.slice(-tailBudget).replace(/^-+|-+$/g, "");
-  return tail ? `${prefix}-${tail}-${hash}` : `${prefix}-${hash}`;
+function compactCodeSourceId(raw: string): string {
+  const prefix = "gstack-code-";
+  const hash = createHash("sha1").update(raw || "_empty").digest("hex").slice(0, 8);
+  const maxLen = 32;
+  const hintRoom = maxLen - prefix.length - 1 - hash.length;
+  const repoHint = raw
+    .replace(/\.git$/i, "")
+    .split(/[/:]/)
+    .filter(Boolean)
+    .pop() || "";
+  const hint = repoHint
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+  if (!hint) return `${prefix}${hash}`;
+  const compactHint = hint.slice(0, Math.max(1, hintRoom)).replace(/-+$/g, "") || "repo";
+  return `${prefix}${compactHint}-${hash}`;
 }
 
 function gbrainAvailable(): boolean {
