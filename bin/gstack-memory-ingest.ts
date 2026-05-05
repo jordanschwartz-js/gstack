@@ -34,8 +34,8 @@
  * keep V1 ship-tight. See TODOS.md.
  *
  * V1.5 NOTE: When `gbrain put_file` ships in the gbrain CLI (cross-repo P0 TODO),
- * transcripts will route to Supabase Storage instead of put_page. Until then, all
- * content rides put_page; gbrain's native dedup keys on session_id.
+ * transcripts will route to Supabase Storage instead of page writes. Until then,
+ * all content rides `gbrain put`; gbrain's native dedup keys on session_id.
  */
 
 import {
@@ -132,6 +132,7 @@ interface BulkResult {
   written: number;
   skipped_secret: number;
   skipped_dedup: number;
+  skipped_internal: number;
   skipped_unattributed: number;
   failed: number;
   duration_ms: number;
@@ -144,6 +145,7 @@ const HOME = homedir();
 const GSTACK_HOME = process.env.GSTACK_HOME || join(HOME, ".gstack");
 const STATE_PATH = join(GSTACK_HOME, ".transcript-ingest-state.json");
 const DEFAULT_INCREMENTAL_BUDGET_MS = 50;
+const GBRAIN_PUT_TIMEOUT_MS = 5 * 60 * 1000;
 
 const ALL_TYPES: MemoryType[] = [
   "transcript",
@@ -173,7 +175,7 @@ Options:
   --all-history        Walk transcripts older than 90 days too.
   --sources <list>     Comma-separated subset: ${ALL_TYPES.join(",")}
   --limit <N>          Stop after N pages written (smoke testing).
-  --no-write           Skip gbrain put_page calls (still updates state file).
+  --no-write           Skip gbrain page writes (still updates state file).
                        Used by tests + dry runs without actual ingest.
   --help               This text.
 `);
@@ -498,12 +500,14 @@ interface ParsedSession {
   agent: "claude-code" | "codex";
   session_id: string;
   cwd: string;
+  git_remote?: string;
   start_time?: string;
   end_time?: string;
   message_count: number;
   tool_calls: number;
   body: string;
   partial: boolean;
+  skip_reason?: string;
 }
 
 function parseTranscriptJsonl(path: string): ParsedSession | null {
@@ -538,13 +542,32 @@ function parseTranscriptJsonl(path: string): ParsedSession | null {
 
   let session_id = "";
   let cwd = "";
+  let gitRemote = "";
   let start_time: string | undefined;
   let end_time: string | undefined;
 
   if (isCodex) {
     session_id = first.payload?.id || first.id || basename(path, ".jsonl");
     cwd = first.payload?.cwd || first.cwd || "";
+    gitRemote = canonicalizeRemote(first.payload?.git?.repository_url || first.payload?.git?.remote_url || "");
     start_time = first.timestamp || first.payload?.timestamp;
+    const last = parsedLines[parsedLines.length - 1];
+    end_time = last?.timestamp;
+    if (isCodexInternalSession(first)) {
+      return {
+        agent,
+        session_id,
+        cwd,
+        git_remote: gitRemote,
+        start_time,
+        end_time,
+        message_count: 0,
+        tool_calls: 0,
+        body: "",
+        partial,
+        skip_reason: "codex-internal-subagent",
+      };
+    }
   } else {
     // Claude Code: look for cwd in first non-queue record
     for (const r of parsedLines) {
@@ -564,7 +587,19 @@ function parseTranscriptJsonl(path: string): ParsedSession | null {
   let toolCalls = 0;
   const bodyParts: string[] = [];
   for (const rec of parsedLines) {
-    if (rec?.type === "user" || rec?.message?.role === "user") {
+    if (isCodex && rec?.type === "response_item" && rec?.payload?.type === "message") {
+      const role = rec.payload.role;
+      if (role !== "user" && role !== "assistant") continue;
+      const content = normalizeMessageContent(role, extractContentText(rec.payload));
+      if (content) {
+        bodyParts.push(`## ${role.charAt(0).toUpperCase() + role.slice(1)}\n\n${content}`);
+        messageCount++;
+      }
+    } else if (isCodex && rec?.type === "response_item" && rec?.payload?.type === "function_call") {
+      toolCalls++;
+      const tool = rec.payload.name || "tool";
+      bodyParts.push(`### Tool call: ${tool}`);
+    } else if (rec?.type === "user" || rec?.message?.role === "user") {
       const content = extractContentText(rec);
       if (content) {
         bodyParts.push(`## User\n\n${content}`);
@@ -585,7 +620,7 @@ function parseTranscriptJsonl(path: string): ParsedSession | null {
       // Codex shape: each record has payload.message
       const msg = rec.payload.message;
       const role = msg.role || "user";
-      const content = extractContentText(msg);
+      const content = normalizeMessageContent(role, extractContentText(msg));
       if (content) {
         bodyParts.push(`## ${role.charAt(0).toUpperCase() + role.slice(1)}\n\n${content}`);
         messageCount++;
@@ -599,6 +634,7 @@ function parseTranscriptJsonl(path: string): ParsedSession | null {
     agent,
     session_id,
     cwd,
+    git_remote: gitRemote,
     start_time,
     end_time,
     message_count: messageCount,
@@ -608,6 +644,35 @@ function parseTranscriptJsonl(path: string): ParsedSession | null {
   };
 }
 
+function normalizeMessageContent(role: string, content: string): string {
+  if (role !== "user") return content;
+  if (isCodexInternalReviewRequest(content)) return "";
+  return stripCodexInjectedContext(content);
+}
+
+function stripCodexInjectedContext(content: string): string {
+  const looksInjected = content.startsWith("# AGENTS.md instructions for ")
+    || (content.includes("<INSTRUCTIONS>") && content.includes("<environment_context>"));
+  if (!looksInjected) return content;
+
+  const marker = /\n## User\r?\n(?:\r?\n)?/g;
+  let markerEnd = -1;
+  for (const match of content.matchAll(marker)) {
+    markerEnd = match.index + match[0].length;
+  }
+  if (markerEnd === -1) return "";
+  return content.slice(markerEnd).trim();
+}
+
+function isCodexInternalSession(first: any): boolean {
+  return Boolean(first?.payload?.source?.subagent);
+}
+
+function isCodexInternalReviewRequest(content: string): boolean {
+  return content.startsWith("The following is the Codex agent history whose request action you are assessing.")
+    || content.startsWith("The following is the Codex agent history added since your last approval assessment.");
+}
+
 function extractContentText(rec: any): string {
   if (!rec) return "";
   if (typeof rec.content === "string") return rec.content;
@@ -615,16 +680,25 @@ function extractContentText(rec: any): string {
   if (typeof rec.message?.content === "string") return rec.message.content;
   if (Array.isArray(rec.message?.content)) {
     return rec.message.content
-      .map((c: any) => (typeof c === "string" ? c : c?.text || ""))
+      .map(extractContentPartText)
       .filter(Boolean)
       .join("\n");
   }
   if (Array.isArray(rec.content)) {
     return rec.content
-      .map((c: any) => (typeof c === "string" ? c : c?.text || ""))
+      .map(extractContentPartText)
       .filter(Boolean)
       .join("\n");
   }
+  return "";
+}
+
+function extractContentPartText(part: any): string {
+  if (typeof part === "string") return part;
+  if (!part) return "";
+  if (typeof part.text === "string") return part.text;
+  if (typeof part.input_text === "string") return part.input_text;
+  if (typeof part.output_text === "string") return part.output_text;
   return "";
 }
 
@@ -659,7 +733,7 @@ function dateOnly(ts: string | undefined): string {
 }
 
 function buildTranscriptPage(path: string, session: ParsedSession): PageRecord {
-  const remote = resolveGitRemote(session.cwd);
+  const remote = session.git_remote || resolveGitRemote(session.cwd);
   const slug_repo = repoSlug(remote);
   const date = dateOnly(session.start_time);
   const sessionPrefix = session.session_id.slice(0, 12);
@@ -678,6 +752,9 @@ function buildTranscriptPage(path: string, session: ParsedSession): PageRecord {
 
   const frontmatter = [
     "---",
+    `type: ${JSON.stringify("transcript")}`,
+    `title: ${JSON.stringify(title)}`,
+    `tags: [${tags.map((t) => JSON.stringify(t)).join(", ")}]`,
     `agent: ${session.agent}`,
     `session_id: ${session.session_id}`,
     `cwd: ${session.cwd || ""}`,
@@ -702,7 +779,7 @@ function buildTranscriptPage(path: string, session: ParsedSession): PageRecord {
     source_path: path,
     session_id: session.session_id,
     cwd: session.cwd,
-    git_remote: remote,
+    git_remote: remote || "_unattributed",
     start_time: session.start_time,
     end_time: session.end_time,
     partial: session.partial,
@@ -729,8 +806,19 @@ function buildArtifactPage(path: string, type: MemoryType): PageRecord {
 
   const tags = [type, `repo:${slug_repo}`, `date:${date}`];
 
+  const frontmatter = [
+    "---",
+    `type: ${JSON.stringify(type)}`,
+    `title: ${JSON.stringify(title)}`,
+    `tags: [${tags.map((t) => JSON.stringify(t)).join(", ")}]`,
+    `source_path: ${JSON.stringify(path)}`,
+    `git_remote: ${JSON.stringify(slug_repo)}`,
+    "---",
+    "",
+  ].join("\n");
+
   // Truncate body to 200KB
-  const body = raw.slice(0, 200000);
+  const body = frontmatter + raw.slice(0, 200000);
 
   return {
     slug,
@@ -745,7 +833,7 @@ function buildArtifactPage(path: string, type: MemoryType): PageRecord {
   };
 }
 
-// ── Writer (calls gbrain put_page) ─────────────────────────────────────────
+// ── Writer (calls gbrain put) ──────────────────────────────────────────────
 
 let _gbrainAvailability: boolean | null = null;
 function gbrainAvailable(): boolean {
@@ -764,17 +852,11 @@ function gbrainPutPage(page: PageRecord): { ok: boolean; error?: string } {
     return { ok: false, error: "gbrain CLI not in PATH" };
   }
   try {
-    const args = [
-      "put_page",
-      "--slug", page.slug,
-      "--title", page.title,
-      "--type", page.type,
-      "--tags", page.tags.join(","),
-    ];
+    const args = ["put", page.slug, "--content"];
     execFileSync("gbrain", args, {
       input: page.body,
       encoding: "utf-8",
-      timeout: 30000,
+      timeout: GBRAIN_PUT_TIMEOUT_MS,
       stdio: ["pipe", "pipe", "pipe"],
     });
     return { ok: true };
@@ -825,7 +907,7 @@ async function probeMode(args: CliArgs): Promise<ProbeReport> {
   }
 
   // Per ED2: ~25-35 min for ~11.7K transcripts = ~150ms/page synchronous
-  // (gitleaks + render + put_page + embedding). Scale linearly.
+  // (gitleaks + render + page write + embedding). Scale linearly.
   const estimateMinutes = Math.max(1, Math.round((newCount + updatedCount) * 0.15 / 60));
 
   return {
@@ -847,6 +929,7 @@ async function ingestPass(args: CliArgs): Promise<BulkResult> {
   let written = 0;
   let skippedSecret = 0;
   let skippedDedup = 0;
+  let skippedInternal = 0;
   let skippedUnattributed = 0;
   let failed = 0;
   let partialPages = 0;
@@ -859,8 +942,38 @@ async function ingestPass(args: CliArgs): Promise<BulkResult> {
       continue;
     }
 
-    // Secret scan first
+    let parsedSession: ParsedSession | null = null;
+    if (type === "transcript") {
+      parsedSession = parseTranscriptJsonl(path);
+      if (!parsedSession) {
+        failed++;
+        continue;
+      }
+      if (parsedSession.skip_reason) {
+        skippedInternal++;
+        state.sessions[path] = {
+          mtime_ns: Math.floor(statSync(path).mtimeMs * 1e6),
+          sha256: fileSha256(path),
+          ingested_at: new Date().toISOString(),
+          page_slug: `__skipped:${parsedSession.skip_reason}`,
+          partial: parsedSession.partial,
+        };
+        if (!args.quiet) {
+          console.error(`[skipped internal] ${path} (${parsedSession.skip_reason})`);
+        }
+        continue;
+      }
+    }
+
+    // Secret scan before any write. Internal Codex sessions are filtered above.
     const scan = secretScanFile(path);
+    if (scan.scanner !== "gitleaks") {
+      skippedSecret++;
+      if (!args.quiet) {
+        console.error(`[secret-scan unavailable] ${path} (${scan.scanner}); skipped`);
+      }
+      continue;
+    }
     if (scan.scanner === "gitleaks" && scan.findings.length > 0) {
       skippedSecret++;
       if (!args.quiet) {
@@ -872,11 +985,7 @@ async function ingestPass(args: CliArgs): Promise<BulkResult> {
     let page: PageRecord;
     try {
       if (type === "transcript") {
-        const session = parseTranscriptJsonl(path);
-        if (!session) {
-          failed++;
-          continue;
-        }
+        const session = parsedSession!;
         if (!args.includeUnattributed && !session.cwd) {
           skippedUnattributed++;
           continue;
@@ -896,13 +1005,22 @@ async function ingestPass(args: CliArgs): Promise<BulkResult> {
       continue;
     }
 
-    const result = args.noWrite
-      ? { ok: true }
-      : await withErrorContext(
-          `put_page:${page.slug}`,
-          async () => gbrainPutPage(page),
-          "gstack-memory-ingest"
-        );
+    let result: { ok: boolean; error?: string };
+    try {
+      result = args.noWrite
+        ? { ok: true }
+        : await withErrorContext(
+            `put:${page.slug}`,
+            async () => {
+              const writeResult = gbrainPutPage(page);
+              if (!writeResult.ok) throw new Error(writeResult.error || "unknown gbrain put failure");
+              return writeResult;
+            },
+            "gstack-memory-ingest"
+          );
+    } catch (err) {
+      result = { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
     if (!result.ok) {
       failed++;
       if (!args.quiet) {
@@ -933,6 +1051,7 @@ async function ingestPass(args: CliArgs): Promise<BulkResult> {
     written,
     skipped_secret: skippedSecret,
     skipped_dedup: skippedDedup,
+    skipped_internal: skippedInternal,
     skipped_unattributed: skippedUnattributed,
     failed,
     duration_ms: Date.now() - t0,
@@ -975,6 +1094,7 @@ function printBulkResult(r: BulkResult, args: CliArgs): void {
   console.log(`  written:               ${r.written}`);
   console.log(`  partial_pages:         ${r.partial_pages}  (will overwrite on next pass)`);
   console.log(`  skipped (dedup):       ${r.skipped_dedup}`);
+  console.log(`  skipped (internal):    ${r.skipped_internal}`);
   console.log(`  skipped (secret-scan): ${r.skipped_secret}`);
   console.log(`  skipped (unattrib):    ${r.skipped_unattributed}`);
   console.log(`  failed:                ${r.failed}`);

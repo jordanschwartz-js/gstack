@@ -15,9 +15,9 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, statSync } from "fs";
+import { chmodSync, mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, statSync } from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { dirname, join } from "path";
 import { spawnSync } from "child_process";
 
 const SCRIPT = join(import.meta.dir, "..", "bin", "gstack-memory-ingest.ts");
@@ -29,7 +29,7 @@ function makeTestHome(): string {
 }
 
 function runScript(args: string[], env: Record<string, string> = {}): { stdout: string; stderr: string; exitCode: number } {
-  const result = spawnSync("bun", [SCRIPT, ...args], {
+  const result = spawnSync(process.execPath, [SCRIPT, ...args], {
     encoding: "utf-8",
     timeout: 30000,
     env: { ...process.env, ...env },
@@ -56,6 +56,11 @@ function writeCodexSession(home: string, ymd: string, content: string): string {
   const file = join(dir, `rollout-${Date.now()}.jsonl`);
   writeFileSync(file, content, "utf-8");
   return file;
+}
+
+function makeExecutable(path: string, content: string): void {
+  writeFileSync(path, content, "utf-8");
+  chmodSync(path, 0o755);
 }
 
 // ── --help and --probe ─────────────────────────────────────────────────────
@@ -263,5 +268,262 @@ describe("gstack-memory-ingest --limit", () => {
     const r = runScript(["--probe", "--limit", "0"]);
     expect(r.exitCode).toBe(1);
     expect(r.stderr).toContain("--limit requires a positive integer");
+  });
+});
+
+// ── Secret-scan gate + gbrain writer ───────────────────────────────────────
+
+describe("gstack-memory-ingest secret scan gate", () => {
+  it("skips writes when gitleaks is unavailable", () => {
+    const home = makeTestHome();
+    const gstackHome = join(home, ".gstack");
+    const fakeBin = join(home, "bin");
+    mkdirSync(gstackHome, { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+    const session = `{"type":"session_meta","payload":{"id":"sess-xyz","cwd":"/tmp/x"},"timestamp":"${new Date().toISOString()}"}\n`;
+    writeCodexSession(home, new Date().toISOString().slice(0, 10), session);
+
+    const r = runScript(["--bulk"], {
+      HOME: home,
+      GSTACK_HOME: gstackHome,
+      PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+    });
+
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("written:               0");
+    expect(r.stdout).toContain("skipped (secret-scan): 1");
+    expect(r.stdout).toContain("failed:                0");
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("writes clean pages through `gbrain put <slug> --content`", () => {
+    const home = makeTestHome();
+    const gstackHome = join(home, ".gstack");
+    const fakeBin = join(home, "bin");
+    const repo = join(home, "repo");
+    const argsLog = join(home, "gbrain-args.log");
+    const bodyLog = join(home, "gbrain-body.md");
+    mkdirSync(gstackHome, { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(repo, { recursive: true });
+    spawnSync("git", ["init"], { cwd: repo, stdio: "ignore" });
+    spawnSync("git", ["remote", "add", "origin", "https://github.com/foo/bar.git"], { cwd: repo, stdio: "ignore" });
+
+    makeExecutable(join(fakeBin, "gitleaks"), "#!/bin/sh\nprintf '[]\\n'\n");
+    makeExecutable(
+      join(fakeBin, "gbrain"),
+      "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$GBRAIN_ARGS_LOG\"\ncat > \"$GBRAIN_BODY_LOG\"\nexit ${GBRAIN_EXIT_CODE:-0}\n"
+    );
+
+    const session = `{"type":"session_meta","payload":{"id":"sess-xyz","cwd":"${repo}"},"timestamp":"${new Date().toISOString()}"}\n`;
+    writeCodexSession(home, new Date().toISOString().slice(0, 10), session);
+
+    const r = runScript(["--bulk", "--quiet"], {
+      HOME: home,
+      GSTACK_HOME: gstackHome,
+      PATH: `${fakeBin}:/usr/bin:/bin`,
+      GBRAIN_ARGS_LOG: argsLog,
+      GBRAIN_BODY_LOG: bodyLog,
+    });
+
+    expect(r.exitCode).toBe(0);
+    expect(readFileSync(argsLog, "utf-8")).toContain("put transcripts/codex/foo-bar/");
+    expect(readFileSync(argsLog, "utf-8")).toContain("--content");
+    expect(readFileSync(bodyLog, "utf-8")).toContain("type: \"transcript\"");
+    expect(readFileSync(bodyLog, "utf-8")).toContain("git_remote: github.com/foo/bar");
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("renders current Codex response_item sessions with user and assistant text", () => {
+    const home = makeTestHome();
+    const gstackHome = join(home, ".gstack");
+    const fakeBin = join(home, "bin");
+    const repo = join(home, "repo");
+    const argsLog = join(home, "gbrain-args.log");
+    const bodyLog = join(home, "gbrain-body.md");
+    mkdirSync(gstackHome, { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(repo, { recursive: true });
+    spawnSync("git", ["init"], { cwd: repo, stdio: "ignore" });
+    spawnSync("git", ["remote", "add", "origin", "https://github.com/foo/bar.git"], { cwd: repo, stdio: "ignore" });
+
+    makeExecutable(join(fakeBin, "gitleaks"), "#!/bin/sh\nprintf '[]\\n'\n");
+    makeExecutable(
+      join(fakeBin, "gbrain"),
+      "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$GBRAIN_ARGS_LOG\"\ncat > \"$GBRAIN_BODY_LOG\"\n"
+    );
+
+    const now = new Date().toISOString();
+    const session = [
+      { type: "session_meta", payload: { id: "sess-current", cwd: repo, git: { repository_url: "https://github.com/foo/bar.git" } }, timestamp: now },
+      { type: "response_item", payload: { type: "message", role: "developer", content: [{ type: "input_text", text: "developer note should stay out" }] }, timestamp: now },
+      {
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{
+            type: "input_text",
+            text: "# AGENTS.md instructions for /tmp/repo\n\n<INSTRUCTIONS>\ninternal setup\n</INSTRUCTIONS>\n<environment_context>\n  <cwd>/tmp/repo</cwd>\n</environment_context>\n\n## User\n\nplease remember luxvault",
+          }],
+        },
+        timestamp: now,
+      },
+      { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "done, captured" }] }, timestamp: now },
+      { type: "response_item", payload: { type: "function_call", name: "exec_command" }, timestamp: now },
+    ].map((row) => JSON.stringify(row)).join("\n") + "\n";
+    writeCodexSession(home, new Date().toISOString().slice(0, 10), session);
+
+    const r = runScript(["--bulk", "--quiet"], {
+      HOME: home,
+      GSTACK_HOME: gstackHome,
+      PATH: `${fakeBin}:/usr/bin:/bin`,
+      GBRAIN_ARGS_LOG: argsLog,
+      GBRAIN_BODY_LOG: bodyLog,
+    });
+
+    expect(r.exitCode).toBe(0);
+    expect(readFileSync(argsLog, "utf-8")).toContain("put transcripts/codex/foo-bar/");
+    const body = readFileSync(bodyLog, "utf-8");
+    expect(body).toContain("message_count: 2");
+    expect(body).toContain("tool_calls: 1");
+    expect(body).toContain("## User\n\nplease remember luxvault");
+    expect(body).toContain("## Assistant\n\ndone, captured");
+    expect(body).toContain("### Tool call: exec_command");
+    expect(body).not.toContain("developer note should stay out");
+    expect(body).not.toContain("AGENTS.md instructions");
+    expect(body).not.toContain("internal setup");
+    expect(body).not.toContain("<environment_context>");
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("drops current Codex injected context-only user messages", () => {
+    const home = makeTestHome();
+    const gstackHome = join(home, ".gstack");
+    const fakeBin = join(home, "bin");
+    const repo = join(home, "repo");
+    const bodyLog = join(home, "gbrain-body.md");
+    mkdirSync(gstackHome, { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(repo, { recursive: true });
+    spawnSync("git", ["init"], { cwd: repo, stdio: "ignore" });
+    spawnSync("git", ["remote", "add", "origin", "https://github.com/foo/bar.git"], { cwd: repo, stdio: "ignore" });
+
+    makeExecutable(join(fakeBin, "gitleaks"), "#!/bin/sh\nprintf '[]\\n'\n");
+    makeExecutable(join(fakeBin, "gbrain"), "#!/bin/sh\ncat > \"$GBRAIN_BODY_LOG\"\n");
+
+    const now = new Date().toISOString();
+    const session = [
+      { type: "session_meta", payload: { id: "sess-context-only", cwd: repo, git: { repository_url: "https://github.com/foo/bar.git" } }, timestamp: now },
+      {
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{
+            type: "input_text",
+            text: "# AGENTS.md instructions for /tmp/repo\n\n<INSTRUCTIONS>\ninternal setup\n</INSTRUCTIONS>\n<environment_context>\n  <cwd>/tmp/repo</cwd>\n</environment_context>",
+          }],
+        },
+        timestamp: now,
+      },
+      { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "actual assistant response" }] }, timestamp: now },
+    ].map((row) => JSON.stringify(row)).join("\n") + "\n";
+    writeCodexSession(home, new Date().toISOString().slice(0, 10), session);
+
+    const r = runScript(["--bulk", "--quiet"], {
+      HOME: home,
+      GSTACK_HOME: gstackHome,
+      PATH: `${fakeBin}:/usr/bin:/bin`,
+      GBRAIN_BODY_LOG: bodyLog,
+    });
+
+    expect(r.exitCode).toBe(0);
+    const body = readFileSync(bodyLog, "utf-8");
+    expect(body).toContain("message_count: 1");
+    expect(body).toContain("## Assistant\n\nactual assistant response");
+    expect(body).not.toContain("AGENTS.md instructions");
+    expect(body).not.toContain("internal setup");
+    expect(body).not.toContain("<environment_context>");
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("skips Codex subagent sessions instead of indexing reviewer context", () => {
+    const home = makeTestHome();
+    const gstackHome = join(home, ".gstack");
+    const fakeBin = join(home, "bin");
+    const repo = join(home, "repo");
+    const bodyLog = join(home, "gbrain-body.md");
+    mkdirSync(gstackHome, { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(repo, { recursive: true });
+
+    makeExecutable(join(fakeBin, "gitleaks"), "#!/bin/sh\nprintf '[]\\n'\n");
+    makeExecutable(join(fakeBin, "gbrain"), "#!/bin/sh\ncat > \"$GBRAIN_BODY_LOG\"\n");
+
+    const now = new Date().toISOString();
+    const session = [
+      {
+        type: "session_meta",
+        payload: {
+          id: "sess-subagent",
+          cwd: repo,
+          source: { subagent: { other: "guardian" } },
+        },
+        timestamp: now,
+      },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "The following is the Codex agent history whose request action you are assessing." }] }, timestamp: now },
+    ].map((row) => JSON.stringify(row)).join("\n") + "\n";
+    writeCodexSession(home, new Date().toISOString().slice(0, 10), session);
+
+    const r = runScript(["--bulk"], {
+      HOME: home,
+      GSTACK_HOME: gstackHome,
+      PATH: `${fakeBin}:/usr/bin:/bin`,
+      GBRAIN_BODY_LOG: bodyLog,
+    });
+
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("written:               0");
+    expect(r.stdout).toContain("skipped (internal):    1");
+    expect(r.stdout).toContain("failed:                0");
+    const state = JSON.parse(readFileSync(join(gstackHome, ".transcript-ingest-state.json"), "utf-8"));
+    const entry = Object.values(state.sessions)[0] as { page_slug: string };
+    expect(entry.page_slug).toBe("__skipped:codex-internal-subagent");
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("reports gbrain write failures without stopping later clean writes", () => {
+    const home = makeTestHome();
+    const gstackHome = join(home, ".gstack");
+    const fakeBin = join(home, "bin");
+    const repo = join(home, "repo");
+    mkdirSync(gstackHome, { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(repo, { recursive: true });
+    spawnSync("git", ["init"], { cwd: repo, stdio: "ignore" });
+    spawnSync("git", ["remote", "add", "origin", "https://github.com/foo/bar.git"], { cwd: repo, stdio: "ignore" });
+
+    makeExecutable(join(fakeBin, "gitleaks"), "#!/bin/sh\nprintf '[]\\n'\n");
+    makeExecutable(join(fakeBin, "gbrain"), "#!/bin/sh\nexit 42\n");
+
+    const now = new Date().toISOString();
+    const session = [
+      { type: "session_meta", payload: { id: "sess-fail", cwd: repo }, timestamp: now },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "this write will fail" }] }, timestamp: now },
+    ].map((row) => JSON.stringify(row)).join("\n") + "\n";
+    writeCodexSession(home, new Date().toISOString().slice(0, 10), session);
+
+    const r = runScript(["--bulk"], {
+      HOME: home,
+      GSTACK_HOME: gstackHome,
+      PATH: `${fakeBin}:/usr/bin:/bin`,
+    });
+
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("written:               0");
+    expect(r.stdout).toContain("failed:                1");
+    expect(r.stderr).toContain("[put-error]");
+    rmSync(home, { recursive: true, force: true });
   });
 });

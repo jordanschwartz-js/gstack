@@ -9,7 +9,7 @@
  *                                    --strategy code` (incremental) or
  *                                    `gbrain reindex-code --yes` (--full).
  *                                    NEVER `gbrain import` (markdown only).
- *   2. Transcripts + curated memory → gstack-memory-ingest (typed put_page)
+ *   2. Transcripts + curated memory → gstack-memory-ingest (typed page writes)
  *   3. Curated artifacts to git    → gstack-brain-sync (existing pipeline)
  *
  * Modes:
