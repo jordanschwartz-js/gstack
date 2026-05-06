@@ -627,6 +627,7 @@ describe("gstack-memory-ingest current Codex transcript handling", () => {
     expect(r.stderr).toContain("[put-error]");
     rmSync(home, { recursive: true, force: true });
   });
+
 });
 
 describe("gstack-memory-ingest skip state + artifact slugs", () => {
