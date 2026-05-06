@@ -296,6 +296,77 @@ describe("gstack-memory-ingest secret scan gate", () => {
     rmSync(home, { recursive: true, force: true });
   });
 
+  it("remembers transcript skips with secret-scan findings", () => {
+    const home = makeTestHome();
+    const gstackHome = join(home, ".gstack");
+    const fakeBin = join(home, "bin");
+    const repo = join(home, "repo");
+    mkdirSync(gstackHome, { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(repo, { recursive: true });
+
+    makeExecutable(
+      join(fakeBin, "gitleaks"),
+      "#!/bin/sh\nprintf '[{\"RuleID\":\"generic-api-key\",\"Description\":\"test\",\"StartLine\":1,\"Secret\":\"abcd1234secret\"}]\\n'\n"
+    );
+    makeExecutable(join(fakeBin, "gbrain"), "#!/bin/sh\nexit 99\n");
+
+    const session = `{"type":"session_meta","payload":{"id":"sess-secret","cwd":"${repo}"},"timestamp":"${new Date().toISOString()}"}\n`;
+    const file = writeCodexSession(home, new Date().toISOString().slice(0, 10), session);
+
+    const r = runScript(["--incremental", "--sources", "transcript"], {
+      HOME: home,
+      GSTACK_HOME: gstackHome,
+      PATH: `${fakeBin}:/usr/bin:/bin`,
+    });
+
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("skipped (secret-scan): 1");
+    const state = JSON.parse(readFileSync(join(gstackHome, ".transcript-ingest-state.json"), "utf-8"));
+    expect(state.sessions[file].page_slug).toBe("__skipped:secret-scan");
+
+    const probe = runScript(["--probe", "--sources", "transcript"], {
+      HOME: home,
+      GSTACK_HOME: gstackHome,
+      PATH: `${fakeBin}:/usr/bin:/bin`,
+    });
+    expect(probe.stdout).toContain("New (never ingested):  0");
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("remembers unattributed transcript skips", () => {
+    const home = makeTestHome();
+    const gstackHome = join(home, ".gstack");
+    const fakeBin = join(home, "bin");
+    mkdirSync(gstackHome, { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+
+    makeExecutable(join(fakeBin, "gitleaks"), "#!/bin/sh\nprintf '[]\\n'\n");
+    makeExecutable(join(fakeBin, "gbrain"), "#!/bin/sh\nexit 99\n");
+
+    const session = `{"type":"session_meta","payload":{"id":"sess-unattributed"},"timestamp":"${new Date().toISOString()}"}\n`;
+    const file = writeCodexSession(home, new Date().toISOString().slice(0, 10), session);
+
+    const r = runScript(["--incremental", "--sources", "transcript"], {
+      HOME: home,
+      GSTACK_HOME: gstackHome,
+      PATH: `${fakeBin}:/usr/bin:/bin`,
+    });
+
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("skipped (unattrib):    1");
+    const state = JSON.parse(readFileSync(join(gstackHome, ".transcript-ingest-state.json"), "utf-8"));
+    expect(state.sessions[file].page_slug).toBe("__skipped:unattributed");
+
+    const probe = runScript(["--probe", "--sources", "transcript"], {
+      HOME: home,
+      GSTACK_HOME: gstackHome,
+      PATH: `${fakeBin}:/usr/bin:/bin`,
+    });
+    expect(probe.stdout).toContain("New (never ingested):  0");
+    rmSync(home, { recursive: true, force: true });
+  });
+
   it("writes clean pages through `gbrain put <slug> --content`", () => {
     const home = makeTestHome();
     const gstackHome = join(home, ".gstack");
@@ -524,6 +595,35 @@ describe("gstack-memory-ingest secret scan gate", () => {
     expect(r.stdout).toContain("written:               0");
     expect(r.stdout).toContain("failed:                1");
     expect(r.stderr).toContain("[put-error]");
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("normalizes mixed-case project names in artifact slugs", () => {
+    const home = makeTestHome();
+    const gstackHome = join(home, ".gstack");
+    const fakeBin = join(home, "bin");
+    const argsLog = join(home, "gbrain-args.log");
+    mkdirSync(join(gstackHome, "projects", "OpenClaw"), { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+
+    makeExecutable(join(fakeBin, "gitleaks"), "#!/bin/sh\nprintf '[]\\n'\n");
+    makeExecutable(
+      join(fakeBin, "gbrain"),
+      "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$GBRAIN_ARGS_LOG\"\ncat >/dev/null\n"
+    );
+    writeFileSync(join(gstackHome, "projects", "OpenClaw", "timeline.jsonl"), '{"event":"setup"}\n', "utf-8");
+
+    const r = runScript(["--incremental", "--sources", "timeline", "--quiet"], {
+      HOME: home,
+      GSTACK_HOME: gstackHome,
+      PATH: `${fakeBin}:/usr/bin:/bin`,
+      GBRAIN_ARGS_LOG: argsLog,
+    });
+
+    expect(r.exitCode).toBe(0);
+    const args = readFileSync(argsLog, "utf-8");
+    expect(args).toContain("put timelines/openclaw/");
+    expect(args).not.toContain("OpenClaw");
     rmSync(home, { recursive: true, force: true });
   });
 });

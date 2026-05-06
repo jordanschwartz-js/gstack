@@ -355,12 +355,12 @@ Before calling AskUserQuestion, verify:
 _GSTACK_HOME="${GSTACK_HOME:-$HOME/.gstack}"
 _BRAIN_REMOTE_FILE="$HOME/.gstack-brain-remote.txt"
 _BRAIN_SYNC_BIN="~/.claude/skills/gstack/bin/gstack-brain-sync"
+_GBRAIN_SYNC_BIN="~/.claude/skills/gstack/bin/gstack-gbrain-sync"
 _BRAIN_CONFIG_BIN="~/.claude/skills/gstack/bin/gstack-config"
-
-# /sync-gbrain context-load: teach the agent to use gbrain when it's available.
-# Mutually exclusive variants per /plan-eng-review §4. Empty string when gbrain
-# is not configured (zero context cost for non-gbrain users).
 _GBRAIN_CONFIG="$HOME/.gbrain/config.json"
+_GBRAIN_RAN=0
+
+# /sync-gbrain context-load; empty when gbrain is not configured.
 if [ -f "$_GBRAIN_CONFIG" ] && command -v gbrain >/dev/null 2>&1; then
   _GBRAIN_VERSION_OK=$(gbrain --version 2>/dev/null | grep -c '^gbrain ' || echo 0)
   if [ "$_GBRAIN_VERSION_OK" -gt 0 ] 2>/dev/null; then
@@ -387,6 +387,13 @@ if [ -f "$_GBRAIN_CONFIG" ] && command -v gbrain >/dev/null 2>&1; then
 fi
 
 _BRAIN_SYNC_MODE=$("$_BRAIN_CONFIG_BIN" get gbrain_sync_mode 2>/dev/null || echo off)
+_TRANSCRIPT_MODE=$("$_BRAIN_CONFIG_BIN" get transcript_ingest_mode 2>/dev/null || echo off)
+
+if [ "$_TRANSCRIPT_MODE" = "incremental" ] && [ -x "$_GBRAIN_SYNC_BIN" ] && [ -f "$_GBRAIN_CONFIG" ] && command -v gbrain >/dev/null 2>&1; then
+  _GBRAIN_ARGS="--incremental --quiet"
+  [ "$_BRAIN_SYNC_MODE" = "off" ] && _GBRAIN_ARGS="$_GBRAIN_ARGS --no-brain-sync"
+  "$_GBRAIN_SYNC_BIN" $_GBRAIN_ARGS >/dev/null 2>&1 && _GBRAIN_RAN=1 || true
+fi
 
 if [ -f "$_BRAIN_REMOTE_FILE" ] && [ ! -d "$_GSTACK_HOME/.git" ] && [ "$_BRAIN_SYNC_MODE" = "off" ]; then
   _BRAIN_NEW_URL=$(head -1 "$_BRAIN_REMOTE_FILE" 2>/dev/null | tr -d '[:space:]')
@@ -409,7 +416,9 @@ if [ -d "$_GSTACK_HOME/.git" ] && [ "$_BRAIN_SYNC_MODE" != "off" ]; then
     ( cd "$_GSTACK_HOME" && git fetch origin >/dev/null 2>&1 && git merge --ff-only "origin/$(git rev-parse --abbrev-ref HEAD)" >/dev/null 2>&1 ) || true
     echo "$_BRAIN_NOW" > "$_BRAIN_LAST_PULL_FILE"
   fi
-  "$_BRAIN_SYNC_BIN" --once 2>/dev/null || true
+  if [ "$_GBRAIN_RAN" != "1" ]; then
+    "$_BRAIN_SYNC_BIN" --once 2>/dev/null || true
+  fi
 fi
 
 if [ -d "$_GSTACK_HOME/.git" ] && [ "$_BRAIN_SYNC_MODE" != "off" ]; then

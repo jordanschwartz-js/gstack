@@ -309,6 +309,21 @@ function fileChangedSinceState(path: string, state: IngestState): boolean {
   }
 }
 
+function rememberSkippedSession(
+  state: IngestState,
+  path: string,
+  reason: string,
+  partial?: boolean,
+): void {
+  state.sessions[path] = {
+    mtime_ns: Math.floor(statSync(path).mtimeMs * 1e6),
+    sha256: fileSha256(path),
+    ingested_at: new Date().toISOString(),
+    page_slug: `__skipped:${reason}`,
+    partial,
+  };
+}
+
 // ── Walkers ────────────────────────────────────────────────────────────────
 
 interface WalkContext {
@@ -723,6 +738,14 @@ function repoSlug(remote: string): string {
   return remote.replace(/\//g, "-");
 }
 
+function slugSegment(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "") || "item";
+}
+
 function dateOnly(ts: string | undefined): string {
   if (!ts) return new Date().toISOString().slice(0, 10);
   try {
@@ -794,15 +817,17 @@ function buildArtifactPage(path: string, type: MemoryType): PageRecord {
   const raw = readFileSync(path, "utf-8");
 
   // Extract repo slug from path: ~/.gstack/projects/<slug>/...
-  let slug_repo = "_unattributed";
+  let rawRepo = "_unattributed";
   const m = path.match(/\/\.gstack\/projects\/([^/]+)\//);
-  if (m) slug_repo = m[1];
+  if (m) rawRepo = m[1];
+  const slug_repo = rawRepo === "_unattributed" ? rawRepo : slugSegment(rawRepo);
 
   const date = new Date(stats.mtimeMs).toISOString().slice(0, 10);
   const baseName = basename(path, path.endsWith(".jsonl") ? ".jsonl" : ".md");
+  const baseSlug = slugSegment(baseName);
 
-  const slug = `${type}s/${slug_repo}/${date}-${baseName}`;
-  const title = `${type} — ${slug_repo} — ${date} — ${baseName}`;
+  const slug = `${type}s/${slug_repo}/${date}-${baseSlug}`;
+  const title = `${type} — ${rawRepo} — ${date} — ${baseName}`;
 
   const tags = [type, `repo:${slug_repo}`, `date:${date}`];
 
@@ -951,16 +976,15 @@ async function ingestPass(args: CliArgs): Promise<BulkResult> {
       }
       if (parsedSession.skip_reason) {
         skippedInternal++;
-        state.sessions[path] = {
-          mtime_ns: Math.floor(statSync(path).mtimeMs * 1e6),
-          sha256: fileSha256(path),
-          ingested_at: new Date().toISOString(),
-          page_slug: `__skipped:${parsedSession.skip_reason}`,
-          partial: parsedSession.partial,
-        };
+        rememberSkippedSession(state, path, parsedSession.skip_reason, parsedSession.partial);
         if (!args.quiet) {
           console.error(`[skipped internal] ${path} (${parsedSession.skip_reason})`);
         }
+        continue;
+      }
+      if (!args.includeUnattributed && !parsedSession.cwd) {
+        skippedUnattributed++;
+        rememberSkippedSession(state, path, "unattributed", parsedSession.partial);
         continue;
       }
     }
@@ -976,6 +1000,7 @@ async function ingestPass(args: CliArgs): Promise<BulkResult> {
     }
     if (scan.scanner === "gitleaks" && scan.findings.length > 0) {
       skippedSecret++;
+      rememberSkippedSession(state, path, "secret-scan", parsedSession?.partial);
       if (!args.quiet) {
         console.error(`[secret-scan match] ${path} (${scan.findings.length} finding${scan.findings.length === 1 ? "" : "s"}); skipped`);
       }
@@ -988,11 +1013,13 @@ async function ingestPass(args: CliArgs): Promise<BulkResult> {
         const session = parsedSession!;
         if (!args.includeUnattributed && !session.cwd) {
           skippedUnattributed++;
+          rememberSkippedSession(state, path, "unattributed", session.partial);
           continue;
         }
         page = buildTranscriptPage(path, session);
         if (!args.includeUnattributed && page.git_remote === "_unattributed") {
           skippedUnattributed++;
+          rememberSkippedSession(state, path, "unattributed", page.partial);
           continue;
         }
         if (page.partial) partialPages++;
