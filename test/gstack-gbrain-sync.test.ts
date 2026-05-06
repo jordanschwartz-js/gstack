@@ -289,8 +289,8 @@ exit 0
     const m = (r.stdout || "").match(/gbrain sources add (\S+)/);
     expect(m).not.toBeNull();
     const id = m![1];
-    // Expect hash-only fallback shape: gstack-code-<6 hex chars>
-    expect(id).toMatch(/^gstack-code-[0-9a-f]{6}$/);
+    // Expect hash-only fallback shape: gstack-code-<8 hex chars>
+    expect(id).toMatch(/^gstack-code-[0-9a-f]{8}$/);
     expect(id.length).toBeLessThanOrEqual(32);
 
     rmSync(parent, { recursive: true, force: true });

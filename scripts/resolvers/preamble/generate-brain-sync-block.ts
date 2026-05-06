@@ -8,11 +8,15 @@
  *   1. If ~/.gstack-artifacts-remote.txt (or legacy ~/.gstack-brain-remote.txt
  *      during the v1.27.0.0 migration window) exists AND ~/.gstack/.git is
  *      missing, surface a restore-available hint (does NOT auto-run restore).
- *   2. If sync is on, run `gstack-brain-sync --once` (drain + push). The
+ *   2. If transcript ingest is incremental, run
+ *      `gstack-gbrain-sync --incremental --quiet` (code + memory; artifacts
+ *      sync only when artifacts_sync_mode is enabled).
+ *   3. If sync is on and the unified sync did not run, run
+ *      `gstack-brain-sync --once` (drain + push). The
  *      script keeps its old name; only the config-key + state-file names flip.
- *   3. On first skill of the day (24h cache via .brain-last-pull):
+ *   4. On first skill of the day (24h cache via .brain-last-pull):
  *      `git fetch` + ff-only merge (JSONL merge driver handles conflicts).
- *   4. Emit an `ARTIFACTS_SYNC:` status line so every skill surfaces health.
+ *   5. Emit an `ARTIFACTS_SYNC:` status line so every skill surfaces health.
  *      In remote-MCP mode, the line reads `ARTIFACTS_SYNC: remote-mode
  *      (managed by brain server <host>)` since this machine doesn't sync
  *      anything locally — the brain admin's server pulls from GitHub/GitLab.
@@ -43,12 +47,12 @@ else
   _BRAIN_REMOTE_FILE="$HOME/.gstack-brain-remote.txt"
 fi
 _BRAIN_SYNC_BIN="${ctx.paths.binDir}/gstack-brain-sync"
+_GBRAIN_SYNC_BIN="${ctx.paths.binDir}/gstack-gbrain-sync"
 _BRAIN_CONFIG_BIN="${ctx.paths.binDir}/gstack-config"
-
-# /sync-gbrain context-load: teach the agent to use gbrain when it's available.
-# Mutually exclusive variants per /plan-eng-review §4. Empty string when gbrain
-# is not configured (zero context cost for non-gbrain users).
 _GBRAIN_CONFIG="$HOME/.gbrain/config.json"
+_GBRAIN_RAN=0
+
+# /sync-gbrain context-load; empty when gbrain is not configured.
 if [ -f "$_GBRAIN_CONFIG" ] && command -v gbrain >/dev/null 2>&1; then
   _GBRAIN_VERSION_OK=$(gbrain --version 2>/dev/null | grep -c '^gbrain ' || echo 0)
   if [ "$_GBRAIN_VERSION_OK" -gt 0 ] 2>/dev/null; then
@@ -75,6 +79,13 @@ if [ -f "$_GBRAIN_CONFIG" ] && command -v gbrain >/dev/null 2>&1; then
 fi
 
 _BRAIN_SYNC_MODE=$("$_BRAIN_CONFIG_BIN" get artifacts_sync_mode 2>/dev/null || echo off)
+_TRANSCRIPT_MODE=$("$_BRAIN_CONFIG_BIN" get transcript_ingest_mode 2>/dev/null || echo off)
+
+if [ "$_TRANSCRIPT_MODE" = "incremental" ] && [ -x "$_GBRAIN_SYNC_BIN" ] && [ -f "$_GBRAIN_CONFIG" ] && command -v gbrain >/dev/null 2>&1; then
+  _GBRAIN_ARGS="--incremental --quiet"
+  [ "$_BRAIN_SYNC_MODE" = "off" ] && _GBRAIN_ARGS="$_GBRAIN_ARGS --no-brain-sync"
+  "$_GBRAIN_SYNC_BIN" $_GBRAIN_ARGS >/dev/null 2>&1 && _GBRAIN_RAN=1 || true
+fi
 
 # Detect remote-MCP mode (Path 4 of /setup-gbrain). Local artifacts sync is
 # a no-op in remote mode; the brain server pulls from GitHub/GitLab on its
@@ -110,7 +121,9 @@ if [ -d "$_GSTACK_HOME/.git" ] && [ "$_BRAIN_SYNC_MODE" != "off" ]; then
     ( cd "$_GSTACK_HOME" && git fetch origin >/dev/null 2>&1 && git merge --ff-only "origin/$(git rev-parse --abbrev-ref HEAD)" >/dev/null 2>&1 ) || true
     echo "$_BRAIN_NOW" > "$_BRAIN_LAST_PULL_FILE"
   fi
-  "$_BRAIN_SYNC_BIN" --once 2>/dev/null || true
+  if [ "$_GBRAIN_RAN" != "1" ]; then
+    "$_BRAIN_SYNC_BIN" --once 2>/dev/null || true
+  fi
 fi
 
 if [ "$_GBRAIN_MCP_MODE" = "remote-http" ]; then

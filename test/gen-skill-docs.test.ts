@@ -1464,6 +1464,13 @@ describe('preamble routing injection', () => {
     expect(shipContent).toContain('When in doubt, invoke the skill');
     expect(shipContent).not.toContain('Do NOT answer directly');
   });
+
+  test('preamble runs documented incremental gbrain sync on skill start', () => {
+    expect(shipContent).toContain('transcript_ingest_mode');
+    expect(shipContent).toContain('gstack-gbrain-sync');
+    expect(shipContent).toContain('--incremental --quiet');
+    expect(shipContent).toContain('--no-brain-sync');
+  });
 });
 
 // --- {{DESIGN_OUTSIDE_VOICES}} resolver tests ---
